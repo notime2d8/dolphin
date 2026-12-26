@@ -1,0 +1,32 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# clang-cl 22 for Windows ARM64 pinned to ARMv8.0 + CRC32 + AES/SHA
+# (Dolphin asks for CRC; the A72/A53 have all three),
+# tuned for Cortex-A72. Our flags go first: CMake puts the source after "--".
+#  /w: Dolphin's /W4 /WX would fail on clang-only warnings.
+#  C errors clang made default (MSVC only warns): implicit declarations,
+#  incompatible pointers.
+#  _MSC_FULL_VER: Source/PCH/pch.h wants Visual Studio 2026 (19.51).
+#  c++11-narrowing: MSVC accepts the narrowing in D3D init lists.
+#  cppwinrt-overlay.yaml (mkoverlay.py): case-insensitive C++/WinRT headers.
+#  include/: clang's arm_neon.h behind MSVC's <arm64_neon.h> name.
+#  -march from the project is dropped: ours adds crypto, which AES.cpp and
+#  SHA1.cpp intrinsics need (used only after a runtime CPU check).
+#  "-include f" (GCC-style, added for non-MSVC compiler IDs) becomes /FI.
+T=${VITA_WIN_TOOLCHAIN:?}
+here="$(dirname "$0")"
+a=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -include) a+=("/FI$2"); shift 2;;
+    -march=*|/clang:-march=*) shift;;
+    *) a+=("$1"); shift;;
+  esac
+done
+exec "$T/arm64/clang-cl" /clang:-march=armv8-a+crc+crypto /clang:-mtune=cortex-a72 /w \
+  /clang:-fms-compatibility-version=19.51.36252 \
+  /clang:-Wno-error=implicit-function-declaration /clang:-Wno-error=implicit-int \
+  /clang:-Wno-error=incompatible-pointer-types /clang:-Wno-error=int-conversion \
+  /clang:-Wno-c++11-narrowing \
+  -Xclang -ivfsoverlay -Xclang "${VITA_BUILD_DIR:?}/cppwinrt-overlay.yaml" \
+  /I "$here/include" /imsvc "$T/sdkinc/10.0.26100.0/cppwinrt" "${a[@]}"
