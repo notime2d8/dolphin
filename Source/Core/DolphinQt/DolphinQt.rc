@@ -1,6 +1,7 @@
 // Microsoft Visual C++ generated resource script.
 //
 #include "resource.h"
-IDI_ICON1               ICON                    "..\\..\\..\\Data\\Dolphin.ico"
-"dolphin"               ICON                    "..\\..\\..\\Data\\Dolphin.ico"
+// llvm-rc on Linux needs forward slashes and an unquoted name (rc upper-cases it anyway).
+IDI_ICON1               ICON                    "../../../Data/Dolphin.ico"
+dolphin                 ICON                    "../../../Data/Dolphin.ico"
 

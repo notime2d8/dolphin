@@ -27,6 +27,37 @@ static bool IsOnThread(const Core::System& system)
   return system.IsDualCoreMode();
 }
 
+// Dual core: the GPU thread's FIFO loop reads and updates CPReadPointer and CPReadWriteDistance
+// without a lock, between its read-enable and distance checks and its fetch_sub. Before the CPU
+// rewrites either while reads are enabled, hold reads off and wait for a complete loop run, so no
+// iteration is in flight (otherwise the loop's fetch_sub lands on the new distance and wraps it
+// below zero, and it keeps decoding from a stale read pointer). Returns whether reads have to be
+// turned back on with ResumeGpuFifoReads. Does nothing in single core and with the deterministic
+// GPU thread, where the FIFO is only touched on the CPU thread.
+static bool PauseGpuFifoReads(Core::System& system)
+{
+  if (!IsOnThread(system) || system.GetFifo().UseDeterministicGPUThread())
+    return false;
+
+  auto& fifo = system.GetCommandProcessor().GetFifo();
+  if (fifo.bFF_GPReadEnable.exchange(0, std::memory_order_relaxed) == 0)
+    return false;
+
+  system.GetFifo().RunGpu();
+  system.GetFifo().FlushGpu();
+  return true;
+}
+
+static void ResumeGpuFifoReads(Core::System& system, bool paused)
+{
+  if (!paused)
+    return;
+
+  // Release: pairs with the GPU loop's acquire load, so it sees the values just written.
+  system.GetCommandProcessor().GetFifo().bFF_GPReadEnable.store(1, std::memory_order_release);
+  system.GetFifo().RunGpu();
+}
+
 static void UpdateInterrupts_Wrapper(Core::System& system, u64 userdata, s64 cyclesLate)
 {
   system.GetCommandProcessor().UpdateInterrupts(userdata);
@@ -252,9 +283,26 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
     fifo_rw_distance_lo_r =
         MMIO::DirectRead<u16>(MMIO::Utils::LowPart(&m_fifo.CPReadWriteDistance));
   }
-  mmio->Register(base | FIFO_RW_DISTANCE_LO, fifo_rw_distance_lo_r,
-                 MMIO::DirectWrite<u16>(MMIO::Utils::LowPart(&m_fifo.CPReadWriteDistance),
-                                        WMASK_LO_ALIGN_32BIT));
+  MMIO::WriteHandlingMethod<u16>* fifo_rw_distance_lo_w;
+  if (is_on_thread)
+  {
+    fifo_rw_distance_lo_w = MMIO::ComplexWrite<u16>([WMASK_LO_ALIGN_32BIT](Core::System& system_,
+                                                                           u32, u16 val) {
+      auto& fifo_ = system_.GetCommandProcessor().GetFifo();
+      const bool paused = PauseGpuFifoReads(system_);
+      fifo_.CPReadWriteDistance.store(
+          (fifo_.CPReadWriteDistance.load(std::memory_order_relaxed) & 0xFFFF0000) |
+              (val & WMASK_LO_ALIGN_32BIT),
+          std::memory_order_relaxed);
+      ResumeGpuFifoReads(system_, paused);
+    });
+  }
+  else
+  {
+    fifo_rw_distance_lo_w = MMIO::DirectWrite<u16>(
+        MMIO::Utils::LowPart(&m_fifo.CPReadWriteDistance), WMASK_LO_ALIGN_32BIT);
+  }
+  mmio->Register(base | FIFO_RW_DISTANCE_LO, fifo_rw_distance_lo_r, fifo_rw_distance_lo_w);
 
   MMIO::ReadHandlingMethod<u16>* fifo_rw_distance_hi_r;
   if (is_on_thread)
@@ -291,15 +339,35 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                  MMIO::ComplexWrite<u16>([WMASK_HI_RESTRICT](Core::System& system_, u32, u16 val) {
                    auto& fifo_ = system_.GetCommandProcessor().GetFifo();
                    system_.GetFifo().SyncGPUForRegisterAccess();
+                   const bool paused = PauseGpuFifoReads(system_);
                    WriteHigh(fifo_.CPReadWriteDistance, val & WMASK_HI_RESTRICT);
+                   ResumeGpuFifoReads(system_, paused);
                    system_.GetFifo().RunGpu();
                  }));
 
+  MMIO::WriteHandlingMethod<u16>* fifo_read_lo_w;
+  if (is_on_thread)
+  {
+    fifo_read_lo_w = MMIO::ComplexWrite<u16>([WMASK_LO_ALIGN_32BIT](Core::System& system_, u32,
+                                                                    u16 val) {
+      auto& fifo_ = system_.GetCommandProcessor().GetFifo();
+      const bool paused = PauseGpuFifoReads(system_);
+      fifo_.CPReadPointer.store((fifo_.CPReadPointer.load(std::memory_order_relaxed) & 0xFFFF0000) |
+                                    (val & WMASK_LO_ALIGN_32BIT),
+                                std::memory_order_relaxed);
+      ResumeGpuFifoReads(system_, paused);
+    });
+  }
+  else
+  {
+    fifo_read_lo_w =
+        MMIO::DirectWrite<u16>(MMIO::Utils::LowPart(&m_fifo.CPReadPointer), WMASK_LO_ALIGN_32BIT);
+  }
   mmio->Register(
       base | FIFO_READ_POINTER_LO,
       is_on_thread ? MMIO::DirectRead<u16>(MMIO::Utils::LowPart(&m_fifo.SafeCPReadPointer)) :
                      MMIO::DirectRead<u16>(MMIO::Utils::LowPart(&m_fifo.CPReadPointer)),
-      MMIO::DirectWrite<u16>(MMIO::Utils::LowPart(&m_fifo.CPReadPointer), WMASK_LO_ALIGN_32BIT));
+      fifo_read_lo_w);
 
   MMIO::ReadHandlingMethod<u16>* fifo_read_hi_r;
   MMIO::WriteHandlingMethod<u16>* fifo_read_hi_w;
@@ -314,9 +382,11 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
         MMIO::ComplexWrite<u16>([WMASK_HI_RESTRICT](Core::System& system_, u32, u16 val) {
           auto& fifo_ = system_.GetCommandProcessor().GetFifo();
           system_.GetFifo().SyncGPUForRegisterAccess();
+          const bool paused = PauseGpuFifoReads(system_);
           WriteHigh(fifo_.CPReadPointer, val & WMASK_HI_RESTRICT);
           fifo_.SafeCPReadPointer.store(fifo_.CPReadPointer.load(std::memory_order_relaxed),
                                         std::memory_order_relaxed);
+          ResumeGpuFifoReads(system_, paused);
         });
   }
   else
@@ -574,11 +644,28 @@ void CommandProcessorManager::SetCpStatusRegister()
 void CommandProcessorManager::SetCpControlRegister()
 {
   // Just before disabling reads, give the GPU a chance to catch up.
-  if (m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) && !m_cp_ctrl_reg.GPReadEnable)
+  const bool disabling_reads =
+      m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) && !m_cp_ctrl_reg.GPReadEnable;
+  if (disabling_reads)
   {
     m_system.GetFifo().SyncGPUForRegisterAccess();
   }
-  m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_relaxed);
+  // Release: the FIFO pointers and data the game set up before enabling reads must be visible to
+  // the GPU thread once it sees the enable (it loads this with acquire).
+  m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_release);
+  if (disabling_reads)
+  {
+    // Games disable reads before they rewrite the FIFO base, end, read pointer and distance (for
+    // example on a soft reset). In dual core the GPU thread may be in the middle of a FIFO loop
+    // iteration that already passed its read-enable and distance checks. If the CPU rewrites the
+    // distance under it, its fetch_sub wraps the distance below zero, the loop keeps going and it
+    // decodes stale memory ("Unknown Opcode", "Negative fifo.CPReadWriteDistance"). Wake the GPU
+    // thread and wait for a complete loop run, which sees reads disabled and stops touching the
+    // FIFO. Wakeup first: a run started by the loop timeout does not block Wait() on its own.
+    // Both calls do nothing in single core and with the deterministic GPU thread.
+    m_system.GetFifo().RunGpu();
+    m_system.GetFifo().FlushGpu();
+  }
   m_fifo.bFF_BPInt.store(m_cp_ctrl_reg.BPInt, std::memory_order_relaxed);
   m_fifo.bFF_BPEnable.store(m_cp_ctrl_reg.BPEnable, std::memory_order_relaxed);
   m_fifo.bFF_HiWatermarkInt.store(m_cp_ctrl_reg.FifoOverflowIntEnable, std::memory_order_relaxed);

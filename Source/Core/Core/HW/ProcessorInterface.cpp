@@ -121,17 +121,35 @@ void ProcessorInterfaceManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                      // Reset some CP registers. This may trigger an ad-hoc GPU time slice.
                      system.GetCommandProcessor().ResetFifo();
 
-                     // Call Fifo::ResetVideoBuffer() from the video thread. Since that function
-                     // resets various pointers used by the video thread, we can't call it directly
-                     // from the CPU thread, so queue a task to do it instead. In single-core mode,
-                     // AsyncRequests is in passthrough mode, so this will be safely and immediately
-                     // called on the CPU thread.
-
                      // NOTE: GPFifo::ResetGatherPipe() only affects
                      // CPU state, so we can call it directly
 
-                     AsyncRequests::GetInstance()->PushEvent(
-                         [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                     auto& fifo = system.GetFifo();
+                     if (system.IsDualCoreMode() && !fifo.UseDeterministicGPUThread())
+                     {
+                       // ResetFifo disabled GP reads. Wait for a complete GPU loop run, after
+                       // which the video thread no longer touches the video buffer pointers
+                       // until reads are enabled again (it loads the enable with acquire), and
+                       // reset them right here. Queuing the reset to the video thread instead
+                       // let it run late: once the game had set up its FIFO again and the loop
+                       // had started on the new data, the reset dropped the bytes it had
+                       // buffered (or the stale tail of the old stream was decoded in front of
+                       // the new one), and decoding went on from the middle of a command
+                       // ("Unknown Opcode").
+                       fifo.RunGpu();
+                       fifo.FlushGpu();
+                       fifo.ResetVideoBuffer();
+                     }
+                     else
+                     {
+                       // Call Fifo::ResetVideoBuffer() from the video thread. Since that function
+                       // resets various pointers used by the video thread, we can't call it
+                       // directly from the CPU thread, so queue a task to do it instead. In
+                       // single-core mode, AsyncRequests is in passthrough mode, so this will be
+                       // safely and immediately called on the CPU thread.
+                       AsyncRequests::GetInstance()->PushEvent(
+                           [] { Core::System::GetInstance().GetFifo().ResetVideoBuffer(); });
+                     }
                    }
                  }));
 

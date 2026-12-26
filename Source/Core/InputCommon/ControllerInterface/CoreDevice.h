@@ -132,6 +132,11 @@ public:
   std::string GetQualifiedName() const;
   virtual DeviceRemoval UpdateInput() { return DeviceRemoval::Keep; }
 
+  // Return true if UpdateInput may be skipped while nothing references this device (no control
+  // expression, input detector or other owner besides the device list). Only for devices whose
+  // UpdateInput just reads state: no hotplug removal, no accumulated or buffered events.
+  virtual bool CanSkipUpdateWhenUnreferenced() const { return false; }
+
   // May be overridden to implement hotplug removal.
   // Currently handled on a per-backend basis but this could change.
   virtual bool IsValid() const { return true; }

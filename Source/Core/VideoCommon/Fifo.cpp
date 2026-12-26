@@ -4,6 +4,7 @@
 #include "VideoCommon/Fifo.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 
 #include "Common/Assert.h"
@@ -35,6 +36,17 @@
 namespace Fifo
 {
 static constexpr int GPU_TIME_SLOT_SIZE = 1000;
+
+// How long the dual-core GPU thread polls for more FIFO data before it sleeps. On Windows, waking a
+// sleeping thread is a system call (NtAlertThreadByThreadId) on the CPU thread for every RunGpu()
+// that finds it asleep; the GPU thread is allowed to sleep about once per emulated millisecond, so
+// without this the CPU thread paid roughly one wake-up per millisecond while the game streamed
+// commands. Linux and Android wake through cheap futexes and keep the old behaviour.
+#ifdef _WIN32
+static constexpr std::chrono::microseconds GPU_THREAD_SPIN_BEFORE_SLEEP{300};
+#else
+static constexpr std::chrono::microseconds GPU_THREAD_SPIN_BEFORE_SLEEP{0};
+#endif
 
 FifoManager::FifoManager(Core::System& system) : m_system{system}
 {
@@ -321,9 +333,12 @@ void FifoManager::RunGpuLoop()
           command_processor.SetCPStatusFromGPU();
 
           // check if we are able to run this buffer
+          // The acquire loads pair with the CPU thread's release store of bFF_GPReadEnable and its
+          // seq_cst add to CPReadWriteDistance, so the FIFO bytes and pointers the CPU wrote before
+          // them are visible here. x86 needs no barrier for this; weakly ordered CPUs (ARM) do.
           while (!command_processor.IsInterruptWaiting() &&
-                 fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) &&
-                 fifo.CPReadWriteDistance.load(std::memory_order_relaxed) &&
+                 fifo.bFF_GPReadEnable.load(std::memory_order_acquire) &&
+                 fifo.CPReadWriteDistance.load(std::memory_order_acquire) &&
                  !AtBreakpoint(m_system))
           {
             if (m_config_sync_gpu && m_sync_ticks.load() < m_config_sync_gpu_min_distance)
@@ -392,7 +407,7 @@ void FifoManager::RunGpuLoop()
           g_framebuffer_manager->RefreshPeekCache();
         }
       },
-      100);
+      100, GPU_THREAD_SPIN_BEFORE_SLEEP);
 }
 
 void FifoManager::FlushGpu()

@@ -196,6 +196,8 @@ struct TCacheEntry
 
   // used to delete textures which haven't been used for TEXTURE_KILL_THRESHOLD frames
   int frameCount = FRAMECOUNT_INVALID;
+  // Vita: frame in which the backing memory was last hashed while bound.
+  int hash_checked_frame = -1;
 
   // Keep an iterator to the entry in m_textures_by_hash, so it does not need to be searched when
   // removing the cache entry
@@ -415,6 +417,24 @@ protected:
   size_t m_temp_size = 0;
 
 private:
+  // Vita: hashes of textures in emulated RAM, valid within one frame and
+  // between two texture invalidate commands, with no EFB copy in between
+  // (VitaHash()). Within that window the hardware's texture cache would not
+  // see a CPU write either.
+  struct VitaHashMemo
+  {
+    const u8* ptr = nullptr;
+    u32 len = 0;
+    u32 samples = 0;
+    u32 gen = 0;
+    u64 hash = 0;
+  };
+  u64 VitaHash(const u8* ptr, u32 len, u32 samples);
+  std::array<VitaHashMemo, 256> m_vita_hash_memo{};
+  int m_vita_memo_frame = -1;
+  u32 m_vita_memo_invalidates = 0;
+  u32 m_vita_memo_gen = 1;
+
   using TexAddrCache = std::multimap<u32, RcTcacheEntry>;
   using TexHashCache = std::multimap<u64, RcTcacheEntry>;
 
