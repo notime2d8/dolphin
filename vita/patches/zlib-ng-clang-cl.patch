@@ -1,0 +1,13 @@
+diff --git a/arch/arm/insert_string_acle.c b/arch/arm/insert_string_acle.c
+index de99023..38f596e 100644
+--- a/arch/arm/insert_string_acle.c
++++ b/arch/arm/insert_string_acle.c
+@@ -6,7 +6,7 @@
+  */
+ 
+ #ifdef ARM_ACLE_CRC_HASH
+-#ifndef _MSC_VER
++#if !defined(_MSC_VER) || defined(__clang__)
+ #  include <arm_acle.h>
+ #endif
+ #include "../../zbuild.h"
