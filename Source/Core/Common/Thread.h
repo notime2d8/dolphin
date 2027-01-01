@@ -19,6 +19,9 @@ int CurrentThreadId();
 void SetThreadAffinity(std::thread::native_handle_type thread, u32 mask);
 void SetCurrentThreadAffinity(u32 mask);
 
+// Prefer the fastest cores of a hybrid CPU for the current thread (soft affinity, Windows only).
+void SetCurrentThreadPreferPerformanceCores();
+
 void SleepCurrentThread(int ms);
 
 // Use this function during a spin-wait to make the current thread

@@ -143,8 +143,29 @@ void PixelEngineManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
                    pe.UpdateInterrupts();
                  }));
 
-  // Token register, readonly.
-  mmio->Register(base | PE_TOKEN_REG, MMIO::DirectRead<u16>(&m_token), MMIO::InvalidWrite<u16>());
+  // Token register, readonly. Games wait for a draw sync token by polling this register in a
+  // tight loop (GXReadDrawSync is a three-instruction leaf function, so the JIT's busy-loop
+  // detection never sees it). Each poll goes through the slow memory path and advances emulated
+  // time by only a few cycles, so a GPU sync costs millions of polls. After a run of quick
+  // polls that see the same value, idle the CPU until the next event instead, as an idle loop
+  // the JIT detects would: the token only changes in an event (SetTokenFinish).
+  mmio->Register(base | PE_TOKEN_REG, MMIO::ComplexRead<u16>([](Core::System& system, u32) {
+                   auto& pe = system.GetPixelEngine();
+                   const u64 now = system.GetCoreTiming().GetTicks();
+                   if (pe.m_token == pe.m_poll_token && now - pe.m_poll_ticks < POLL_WINDOW_TICKS)
+                   {
+                     if (++pe.m_poll_count >= POLL_IDLE_AFTER)
+                       system.GetCoreTiming().Idle();
+                   }
+                   else
+                   {
+                     pe.m_poll_count = 0;
+                     pe.m_poll_token = pe.m_token;
+                   }
+                   pe.m_poll_ticks = now;
+                   return pe.m_token;
+                 }),
+                 MMIO::InvalidWrite<u16>());
 
   // BBOX registers, readonly and need to update a flag.
   for (int i = 0; i < 4; ++i)

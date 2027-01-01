@@ -74,13 +74,13 @@ void GenericLogFmtImpl(LogLevel level, LogType type, const char* file, int line,
 
 static consteval size_t GetPathCutOffPoint()
 {
+  constexpr std::string_view filename = __FILE__;
+  // Windows builds cross-compiled on Linux get __FILE__ with forward slashes.
   constexpr std::string_view pattern =
 #if defined(_WIN32)
-      "Common\\Logging\\LogManager.cpp";
-#else
-      "Common/Logging/LogManager.cpp";
+      filename.ends_with("Common\\Logging\\LogManager.cpp") ? "Common\\Logging\\LogManager.cpp" :
 #endif
-  constexpr std::string_view filename = __FILE__;
+                                                                "Common/Logging/LogManager.cpp";
   static_assert(filename.ends_with(pattern));
   return filename.length() - pattern.length();
 }

@@ -337,7 +337,14 @@ void ControllerInterface::UpdateInput()
   std::vector<std::weak_ptr<ciface::Core::Device>> devices_to_remove;
 
   {
-    std::lock_guard lk_devices(m_devices_mutex);
+    // If another thread is polling the devices right now (the hotkey thread polls every 5 ms, the
+    // emulated CPU thread on SI and Wii Remote updates), don't wait for it: its poll is at least as
+    // recent as ours would be, and blocking the CPU thread behind a slow poll on another core
+    // (possibly an efficiency core) stalls emulation. The only per-channel state, relative inputs,
+    // keeps accumulating and is picked up by this channel's next update.
+    std::unique_lock lk_devices(m_devices_mutex, std::try_to_lock);
+    if (!lk_devices.owns_lock())
+      return;
 
     tls_is_updating_devices = true;
 
@@ -346,8 +353,14 @@ void ControllerInterface::UpdateInput()
 
     for (const auto& d : m_devices)
     {
-      // Theoretically we could avoid updating input on devices that don't have any references to
-      // them, but in practice a few devices types could break in different ways, so we don't
+      // Skipping devices that nothing references could break some device types, so only devices
+      // that opt in are skipped. Control expressions and the input detector hold a shared_ptr to
+      // their device, so a use count of 1 means only m_devices has it. On Windows this skips the
+      // WGInput and XInput copies of a gamepad that is mapped through another backend (each poll
+      // of them is a driver round trip).
+      if (d.use_count() == 1 && d->CanSkipUpdateWhenUnreferenced())
+        continue;
+
       if (d->UpdateInput() == ciface::Core::DeviceRemoval::Remove)
         devices_to_remove.push_back(d);
     }

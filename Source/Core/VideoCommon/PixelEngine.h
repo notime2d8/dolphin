@@ -209,6 +209,12 @@ private:
 
   std::mutex m_token_finish_mutex;
   u16 m_token = 0;
+  // Token polling (RegisterMMIO): the last value seen, when, and how many quick polls in a row.
+  static constexpr u64 POLL_WINDOW_TICKS = 2000;
+  static constexpr u32 POLL_IDLE_AFTER = 16;
+  u16 m_poll_token = 0;
+  u64 m_poll_ticks = 0;
+  u32 m_poll_count = 0;
   u16 m_token_pending = 0;
   bool m_token_interrupt_pending = false;
   bool m_finish_interrupt_pending = false;

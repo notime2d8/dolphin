@@ -4,8 +4,13 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <thread>
+
+#if defined(_MSC_VER) && (defined(_M_ARM64) || defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 
 #include "Common/Event.h"
 #include "Common/Flag.h"
@@ -122,8 +127,13 @@ public:
   // requirements.
   // The optional timeout parameter is a timeout for how periodically the payload should be called.
   // Use timeout = 0 to run without a timeout at all.
+  // The optional spin parameter makes the worker poll for a new Wakeup() for up to this long before
+  // it goes to sleep. A Wakeup() that lands in that window costs no event (no system call on either
+  // side), which pays off where waking a sleeping thread is expensive (Windows) and Wakeup() comes
+  // in bursts.
   template <class F>
-  void Run(F payload, int64_t timeout = 0)
+  void Run(F payload, int64_t timeout = 0,
+           std::chrono::microseconds spin = std::chrono::microseconds::zero())
   {
     // Asserts that Prepare is called at least once before we enter the loop.
     // But a good implementation should call this before already.
@@ -164,6 +174,10 @@ public:
         // loop.
         if (m_may_sleep.TestAndClear())
         {
+          // Poll for new work for a short time first; if it comes, rerun the payload.
+          if (spin.count() > 0 && SpinWhileDone(spin))
+            break;
+
           // Try to set the sleeping state.
           if (m_running_state-- != STATE_DONE)
             break;
@@ -233,6 +247,36 @@ public:
   void AllowSleep() { m_may_sleep.Set(); }
 
 private:
+  static void SpinPause()
+  {
+#if defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+  }
+
+  // Returns true as soon as the state leaves STATE_DONE (a Wakeup() came) or a shutdown is
+  // requested, false once the time is up.
+  bool SpinWhileDone(std::chrono::microseconds spin)
+  {
+    const auto end = std::chrono::steady_clock::now() + spin;
+    do
+    {
+      for (int i = 0; i < 64; ++i)
+      {
+        if (m_running_state.load(std::memory_order_relaxed) != STATE_DONE || m_shutdown.IsSet())
+          return true;
+        SpinPause();
+      }
+    } while (std::chrono::steady_clock::now() < end);
+    return false;
+  }
+
   std::mutex m_wait_lock;
   std::mutex m_prepare_lock;
 

@@ -13,6 +13,9 @@
 namespace TMEM
 {
 void InvalidateAll();
+// Vita: counts InvalidateAll() calls; texture memory may have changed since a
+// hash taken under another count.
+u32 InvalidateCount();
 void Invalidate(u32 param);
 void ConfigurationChanged(TexUnitAddress bp_addr, u32 config);
 void Bind(u32 unit, int num_blocks_width, int num_blocks_height, bool is_mipmapped, bool is_32_bit);

@@ -5,6 +5,14 @@
 # linking against this interface library will cause targets to enable PCH
 add_library(use_pch INTERFACE)
 
+# clang-cl cannot share one PCH between modules: force-include the header
+# without precompiling it, so sources still see what pch.h provides.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  target_compile_options(use_pch INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/pch.h>")
+  target_link_libraries(use_pch INTERFACE fmt::fmt)
+  return()
+endif()
+
 # Uncomment this return to disable PCH
 #return()
 

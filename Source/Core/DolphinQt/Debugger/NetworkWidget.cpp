@@ -259,7 +259,8 @@ void NetworkWidget::ConnectWidgets()
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
   using CheckState = Qt::CheckState;
-  static constexpr auto checkStateChanged = &QCheckBox::checkStateChanged;
+  // Not constexpr: clang does not treat a dllimport function's address as constant.
+  static const auto checkStateChanged = &QCheckBox::checkStateChanged;
 #else
   using CheckState = int;
   static constexpr auto checkStateChanged = &QCheckBox::stateChanged;

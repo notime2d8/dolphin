@@ -550,6 +550,7 @@ std::optional<TextureCacheBase::TexPoolEntry> TextureCacheBase::DeserializeTextu
 
 void TextureCacheBase::DoState(PointerWrap& p)
 {
+  m_vita_memo_gen++;
   // Flush all pending XFB copies before either loading or saving.
   FlushEFBCopies();
 
@@ -1391,9 +1392,24 @@ RcTcacheEntry TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
 
     // Otherwise, hash the backing memory and check it's unchanged.
     // FIXME: this doesn't correctly handle textures from tmem.
-    if (!entry->invalidated && entry->base_hash == entry->CalculateHash())
+    //
+    // Vita: once per frame. A stage keeps its texture only while no texture
+    // invalidate command and no change to its texture registers came in (both
+    // clear TMEM::IsValid), and an EFB copy over it sets invalidated; what is
+    // left is the game writing the texture with the CPU and drawing with it
+    // again in the same frame without invalidating TMEM, which the hardware's
+    // texture cache would not see either. Hashing at every draw was 10% of the
+    // GPU thread in Metroid Prime.
+    if (!entry->invalidated)
     {
-      return entry;
+      const int frame = g_presenter->FrameCount();
+      if (entry->hash_checked_frame == frame)
+        return entry;
+      if (entry->base_hash == entry->CalculateHash())
+      {
+        entry->hash_checked_frame = frame;
+        return entry;
+      }
     }
   }
 
@@ -1461,8 +1477,11 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
 
   // TODO: This doesn't hash GB tiles for preloaded RGBA8 textures (instead, it's hashing more data
   // from the low tmem bank than it should)
-  base_hash = Common::GetHash64(texture_info.GetData(), texture_info.GetTextureSize(),
-                                textureCacheSafetyColorSampleSize);
+  base_hash = texture_info.IsFromTmem() ?
+                  Common::GetHash64(texture_info.GetData(), texture_info.GetTextureSize(),
+                                    textureCacheSafetyColorSampleSize) :
+                  VitaHash(texture_info.GetData(), texture_info.GetTextureSize(),
+                           textureCacheSafetyColorSampleSize);
   u32 palette_size = 0;
   if (texture_info.GetPaletteSize())
   {
@@ -2261,6 +2280,9 @@ bool TextureCacheBase::CopyFilterCanOverflow(const std::array<u32, 3>& coefficie
 
 void TextureCacheBase::CopyRenderTargetToTexture(FramebufferCopyResolvedData& resolved_data)
 {
+  // The copy may write emulated RAM that VitaHash() remembers.
+  m_vita_memo_gen++;
+
   // Emulation methods:
   //
   // - EFB to RAM:
@@ -3140,6 +3162,28 @@ int TCacheEntry::HashSampleSize() const
   }
 
   return g_ActiveConfig.iSafeTextureCache_ColorSamples;
+}
+
+u64 TextureCacheBase::VitaHash(const u8* ptr, u32 len, u32 samples)
+{
+  const int frame = g_presenter->FrameCount();
+  const u32 invalidates = TMEM::InvalidateCount();
+  if (frame != m_vita_memo_frame || invalidates != m_vita_memo_invalidates)
+  {
+    m_vita_memo_frame = frame;
+    m_vita_memo_invalidates = invalidates;
+    m_vita_memo_gen++;
+  }
+
+  const u64 key = (reinterpret_cast<uintptr_t>(ptr) >> 5) * 0x9E3779B97F4A7C15ull ^ len ^
+                  (u64{samples} << 32);
+  VitaHashMemo& e = m_vita_hash_memo[(key ^ (key >> 29)) & (m_vita_hash_memo.size() - 1)];
+  if (e.gen == m_vita_memo_gen && e.ptr == ptr && e.len == len && e.samples == samples)
+    return e.hash;
+
+  const u64 hash = Common::GetHash64(ptr, len, samples);
+  e = {ptr, len, samples, m_vita_memo_gen, hash};
+  return hash;
 }
 
 u64 TCacheEntry::CalculateHash() const

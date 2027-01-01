@@ -132,8 +132,16 @@ void ConfigurationChanged(TexUnitAddress bp_addr, u32 config)
   }
 }
 
+static u32 s_invalidate_count;
+
+u32 InvalidateCount()
+{
+  return s_invalidate_count;
+}
+
 void InvalidateAll()
 {
+  s_invalidate_count++;
   for (auto& unit : s_unit)
   {
     unit.state = TextureUnitState::State::INVALID;

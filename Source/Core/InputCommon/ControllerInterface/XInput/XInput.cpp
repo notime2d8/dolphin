@@ -268,6 +268,14 @@ Core::DeviceRemoval Device::UpdateInput()
 {
   PXInputGetState(m_index, &m_state_in);
 
+  // XInputGetBatteryInformation is a driver round trip (an event plus a DeviceIoControl), and
+  // UpdateInput runs several hundred times a second, some of them on the emulated CPU thread.
+  // The level changes slowly, so query it about once a second.
+  const auto now = std::chrono::steady_clock::now();
+  if (now - m_last_battery_update < BATTERY_UPDATE_INTERVAL)
+    return Core::DeviceRemoval::Keep;
+  m_last_battery_update = now;
+
   XINPUT_BATTERY_INFORMATION battery_info = {};
   if (SUCCEEDED(PXInputGetBatteryInformation(m_index, BATTERY_DEVTYPE_GAMEPAD, &battery_info)))
   {

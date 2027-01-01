@@ -4,6 +4,9 @@
 #include "Common/Thread.h"
 
 #ifdef _WIN32
+#include <algorithm>
+#include <vector>
+
 #include <windows.h>
 #include <processthreadsapi.h>
 #else
@@ -54,6 +57,61 @@ void SetThreadAffinity(std::thread::native_handle_type thread, u32 mask)
 void SetCurrentThreadAffinity(u32 mask)
 {
   SetThreadAffinityMask(GetCurrentThread(), mask);
+}
+
+void SetCurrentThreadPreferPerformanceCores()
+{
+  // On hybrid CPUs (e.g. Arm big.LITTLE) the scheduler can leave a busy emulation thread on an
+  // efficiency core. Select the CPU sets of the highest efficiency class (the fastest cores) as
+  // this thread's soft affinity, and opt the thread out of execution speed throttling.
+  ULONG length = 0;
+  GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
+  if (length == 0)
+    return;
+
+  std::vector<u8> buffer(length);
+  auto* const info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data());
+  if (!GetSystemCpuSetInformation(info, length, &length, GetCurrentProcess(), 0))
+    return;
+
+  BYTE min_class = 0xff;
+  BYTE max_class = 0;
+  for (ULONG offset = 0; offset < length;)
+  {
+    const auto* entry = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+    if (entry->Size == 0)
+      break;
+    if (entry->Type == CpuSetInformation)
+    {
+      min_class = std::min(min_class, entry->CpuSet.EfficiencyClass);
+      max_class = std::max(max_class, entry->CpuSet.EfficiencyClass);
+    }
+    offset += entry->Size;
+  }
+
+  // All cores alike: leave the scheduler alone.
+  if (min_class >= max_class)
+    return;
+
+  std::vector<ULONG> ids;
+  for (ULONG offset = 0; offset < length;)
+  {
+    const auto* entry = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
+    if (entry->Size == 0)
+      break;
+    if (entry->Type == CpuSetInformation && entry->CpuSet.EfficiencyClass == max_class)
+      ids.push_back(entry->CpuSet.Id);
+    offset += entry->Size;
+  }
+
+  if (!ids.empty())
+    SetThreadSelectedCpuSets(GetCurrentThread(), ids.data(), static_cast<ULONG>(ids.size()));
+
+  THREAD_POWER_THROTTLING_STATE throttling{};
+  throttling.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+  throttling.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+  throttling.StateMask = 0;
+  SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &throttling, sizeof(throttling));
 }
 
 // Supporting functions
@@ -149,6 +207,11 @@ void SetThreadAffinity(std::thread::native_handle_type thread, u32 mask)
 void SetCurrentThreadAffinity(u32 mask)
 {
   SetThreadAffinity(pthread_self(), mask);
+}
+
+void SetCurrentThreadPreferPerformanceCores()
+{
+  // Linux and Android schedulers (EAS) already move busy threads to the big cores.
 }
 
 void SleepCurrentThread(int ms)

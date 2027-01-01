@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <chrono>
+
 #include <windows.h>
 #include <xinput.h>
 
@@ -34,6 +36,7 @@ public:
   int GetSortPriority() const override { return -2; }
 
   Core::DeviceRemoval UpdateInput() override;
+  bool CanSkipUpdateWhenUnreferenced() const override { return true; }
 
   void UpdateMotors();
 
@@ -41,6 +44,8 @@ private:
   XINPUT_STATE m_state_in{};
   XINPUT_VIBRATION m_state_out{};
   ControlState m_battery_level{};
+  static constexpr std::chrono::seconds BATTERY_UPDATE_INTERVAL{1};
+  std::chrono::steady_clock::time_point m_last_battery_update{};
   const BYTE m_subtype;
   const u8 m_index;
 };

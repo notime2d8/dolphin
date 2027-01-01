@@ -8,6 +8,10 @@
 #include <map>
 
 #include "Common/CommonTypes.h"
+#include "Core/PowerPC/MMU.h"
+#include "Core/CoreTiming.h"
+#include "Common/Logging/Log.h"
+#include "Common/Swap.h"
 
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
@@ -22,11 +26,27 @@
 
 namespace HLE
 {
+// OSYieldThread idling (Vita build). A game thread that waits with
+// "while (!flag) OSYieldThread();" and has no other thread ready runs the scheduler's save and
+// load context code over and over until an interrupt sets the flag: in Metroid Prime that was
+// three quarters of all JIT block runs. With nothing in the run queue the yield cannot switch to
+// another thread, so skip to the next event, as the JIT does for the idle loops it detects.
+// The run queue bits word is the one SelectThread reads with cntlzw (its SDA offset is found when
+// OSYieldThread is, by its code pattern, in PatchFunctions).
+static s16 s_vita_run_queue_sda = 0;
+static void VitaYieldIdle(const Core::CPUThreadGuard& guard)
+{
+  auto& system = guard.GetSystem();
+  const u32 bits_addr = system.GetPPCState().gpr[13] + static_cast<s32>(s_vita_run_queue_sda);
+  if (PowerPC::MMU::HostRead<u32>(guard, bits_addr) == 0)
+    system.GetCoreTiming().Idle();
+}
+
 // Map addresses to the HLE hook index
 static std::map<u32, u32> s_hooked_addresses;
 
 // clang-format off
-constexpr std::array<Hook, 23> os_patches{{
+constexpr std::array<Hook, 24> os_patches{{
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -58,7 +78,8 @@ constexpr std::array<Hook, 23> os_patches{{
 
     {"GeckoCodehandler",             HLE_Misc::GeckoCodeHandlerICacheFlush, HookType::Start,   HookFlag::Fixed},
     {"GeckoHandlerReturnTrampoline", HLE_Misc::GeckoReturnTrampoline,       HookType::Replace, HookFlag::Fixed},
-    {"AppLoaderReport",              HLE_OS::HLE_GeneralDebugPrint,         HookType::Start,   HookFlag::Fixed} // apploader needs OSReport-like function
+    {"AppLoaderReport",              HLE_OS::HLE_GeneralDebugPrint,         HookType::Start,   HookFlag::Fixed}, // apploader needs OSReport-like function
+    {"VitaYieldIdle",                VitaYieldIdle,                         HookType::Start,   HookFlag::Fixed}, // found by code pattern, see above
 }};
 // clang-format on
 
@@ -106,6 +127,51 @@ void PatchFixedFunctions(Core::System& system)
   Patch(system, Gecko::HLE_TRAMPOLINE_ADDRESS, "GeckoHandlerReturnTrampoline");
 }
 
+// Find the SDK's OSYieldThread by its code and hook VitaYieldIdle at its start:
+//   mflr r0; stw r0,4(r1); stwu r1,-16(r1); stw r31,12(r1); bl OSDisableInterrupts;
+//   mr r31,r3; li r3,1; bl SelectThread; mr r3,r31; bl OSRestoreInterrupts
+// and, in SelectThread, the run queue bits: lwz rD,d(r13) followed by cntlzw rX,rD.
+static void PatchYieldIdle(Core::System& system)
+{
+  auto& memory = system.GetMemory();
+  const u8* ram = memory.GetRAM();
+  const u32 size = memory.GetRamSizeReal();
+  if (!ram || size < 0x4000)
+    return;
+  auto word = [&](u32 off) { return Common::swap32(ram + off); };
+  auto is_bl = [](u32 w) { return (w & 0xFC000003) == 0x48000001; };
+  auto bl_target = [](u32 pc, u32 w) {
+    s32 d = static_cast<s32>(w & 0x03FFFFFC);
+    if (d & 0x02000000)
+      d -= 0x04000000;
+    return pc + d;
+  };
+  for (u32 off = 0x3000; off + 40 <= size; off += 4)
+  {
+    if (word(off) != 0x7C0802A6 || word(off + 4) != 0x90010004 || word(off + 8) != 0x9421FFF0 ||
+        word(off + 12) != 0x93E1000C || !is_bl(word(off + 16)) ||
+        (word(off + 20) != 0x3BE30000 && word(off + 20) != 0x7C7F1B78) ||
+        word(off + 24) != 0x38600001 || !is_bl(word(off + 28)) ||
+        (word(off + 32) != 0x7FE3FB78 && word(off + 32) != 0x387F0000) || !is_bl(word(off + 36)))
+      continue;
+    const u32 select = bl_target(off + 28, word(off + 28)) & 0x01FFFFFF;
+    for (u32 p = select; p + 8 <= size && p < select + 0x400; p += 4)
+    {
+      const u32 lwz = word(p), cnt = word(p + 4);
+      const u32 rd = (lwz >> 21) & 31;
+      if ((lwz >> 26) == 32 && ((lwz >> 16) & 31) == 13 && (cnt >> 26) == 31 &&
+          ((cnt >> 1) & 0x3FF) == 26 && ((cnt >> 21) & 31) == rd)
+      {
+        s_vita_run_queue_sda = static_cast<s16>(lwz & 0xFFFF);
+        Patch(system, 0x80000000 | off, "VitaYieldIdle");
+        NOTICE_LOG_FMT(OSHLE, "VitaYieldIdle: OSYieldThread {:08x}, run queue bits r13{:+}",
+                       0x80000000 | off, s_vita_run_queue_sda);
+        return;
+      }
+    }
+  }
+}
+
 void PatchFunctions(Core::System& system)
 {
   auto& power_pc = system.GetPowerPC();
@@ -145,6 +211,7 @@ void PatchFunctions(Core::System& system)
     }
   }
 
+  PatchYieldIdle(system);
   Host_JitCacheInvalidation();
 }
 

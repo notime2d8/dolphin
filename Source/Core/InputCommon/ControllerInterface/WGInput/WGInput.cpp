@@ -4,6 +4,7 @@
 #include "InputCommon/ControllerInterface/WGInput/WGInput.h"
 
 #include <array>
+#include <chrono>
 #include <map>
 #include <string_view>
 #include <utility>
@@ -492,6 +493,9 @@ private:
 
   std::string GetSource() const override { return std::string(SOURCE_NAME); }
 
+  // Removal comes from the RawGameControllerRemoved event, not from UpdateInput.
+  bool CanSkipUpdateWhenUnreferenced() const override { return true; }
+
   Core::DeviceRemoval UpdateInput() override
   {
     // IRawGameController:
@@ -527,8 +531,16 @@ private:
     }
 
     // IGameControllerBatteryInfo:
-    if (!UpdateBatteryLevel())
-      DEBUG_LOG_FMT(CONTROLLERINTERFACE, "WGInput: UpdateBatteryLevel failed.");
+    // TryGetBatteryReport is a slow WinRT call (COM, string and event objects, a driver query),
+    // and UpdateInput runs several hundred times a second, some of them on the emulated CPU
+    // thread. The level changes slowly, so query it about once a second.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_last_battery_update >= BATTERY_UPDATE_INTERVAL)
+    {
+      m_last_battery_update = now;
+      if (!UpdateBatteryLevel())
+        DEBUG_LOG_FMT(CONTROLLERINTERFACE, "WGInput: UpdateBatteryLevel failed.");
+    }
 
     return Core::DeviceRemoval::Keep;
   }
@@ -605,6 +617,8 @@ private:
   WGI::GamepadVibration m_state_out{};
 
   ControlState m_battery_level = 0;
+  static constexpr std::chrono::seconds BATTERY_UPDATE_INTERVAL{1};
+  std::chrono::steady_clock::time_point m_last_battery_update{};
 };
 
 enum class AddRemoveEventType
